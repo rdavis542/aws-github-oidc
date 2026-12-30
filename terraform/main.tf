@@ -96,16 +96,37 @@ resource "aws_iam_role_policy_attachment" "packer" {
   policy_arn = aws_iam_policy.packer.arn
 }
 
-# Trust policy: any aws-* repo owned by github_org can assume the Terraform role.
-# Scoped by repo name pattern so new projects work automatically without updating this config.
+# --- Terraform roles ---
+# Plans run on every push and pull request, so they get a read-only role. Applies
+# and destroys get the admin role, and only from a job in the `production`
+# GitHub environment, which waits for approval and only accepts main.
 #
 # Two sub-claim formats are matched because GitHub rolled out immutable subject
 # claims for OIDC tokens on 2026-07-15: repos created (or renamed/transferred)
-# after that date get "repo:owner@ownerId/repo@repoId:ref:..." instead of the
-# classic "repo:owner/repo:ref:...". Existing repos keep the classic format
+# after that date get "repo:owner@ownerId/repo@repoId:..." instead of the
+# classic "repo:owner/repo:...". Existing repos keep the classic format
 # unless they explicitly opt in, so both must stay accepted.
 # https://github.blog/changelog/2026-04-23-immutable-subject-claims-for-github-actions-oidc-tokens/
+locals {
+  terraform_plan_subjects = [
+    "repo:${var.github_org}/aws-*:*",
+    "repo:${var.github_org}@${var.github_owner_id}/aws-*@*:*",
+  ]
+
+  terraform_apply_subjects = flatten([
+    for repo in var.terraform_apply_repos : [
+      "repo:${var.github_org}/${repo}:environment:${var.apply_environment}",
+      "repo:${var.github_org}@${var.github_owner_id}/${repo}@*:environment:${var.apply_environment}",
+    ]
+  ])
+}
+
 data "aws_iam_policy_document" "terraform_trust" {
+  for_each = {
+    plan  = local.terraform_plan_subjects
+    apply = local.terraform_apply_subjects
+  }
+
   statement {
     effect  = "Allow"
     actions = ["sts:AssumeRoleWithWebIdentity"]
@@ -124,10 +145,7 @@ data "aws_iam_policy_document" "terraform_trust" {
     condition {
       test     = "StringLike"
       variable = "token.actions.githubusercontent.com:sub"
-      values = [
-        "repo:${var.github_org}/aws-*:*",     # classic subject claim
-        "repo:${var.github_org}@*/aws-*@*:*", # immutable subject claim
-      ]
+      values   = each.value
     }
   }
 }
@@ -135,18 +153,56 @@ data "aws_iam_policy_document" "terraform_trust" {
 resource "aws_iam_role" "terraform" {
   name               = "github-actions-terraform"
   description        = "Assumed by GitHub Actions to run Terraform in any aws-* repo"
-  assume_role_policy = data.aws_iam_policy_document.terraform_trust.json
+  assume_role_policy = data.aws_iam_policy_document.terraform_trust["apply"].json
 
   tags = {
     Name = "github-actions-terraform"
   }
 }
 
-# AdministratorAccess is appropriate here: Terraform manages diverse services across all
-# aws-* projects (VPC, RDS, DynamoDB, EC2, S3, CloudFront, Lambda, IAM, etc.).
-# The OIDC trust policy is the real security boundary — only GitHub Actions in aws-* repos
-# can assume this role; no human or long-lived credential can.
+# Terraform manages many services across the aws-* projects, including IAM, so
+# applies need AdministratorAccess. The trust policy above is what limits its use.
 resource "aws_iam_role_policy_attachment" "terraform" {
   role       = aws_iam_role.terraform.name
   policy_arn = "arn:aws:iam::aws:policy/AdministratorAccess"
+}
+
+# The shared workflow finds this role by adding "-plan" to the admin role's ARN,
+# so keep the two names in step.
+resource "aws_iam_role" "terraform_plan" {
+  name               = "${aws_iam_role.terraform.name}-plan"
+  description        = "Read-only role assumed by GitHub Actions to run Terraform plans in any aws-* repo"
+  assume_role_policy = data.aws_iam_policy_document.terraform_trust["plan"].json
+
+  tags = {
+    Name = "${aws_iam_role.terraform.name}-plan"
+  }
+}
+
+resource "aws_iam_role_policy_attachment" "terraform_plan" {
+  role       = aws_iam_role.terraform_plan.name
+  policy_arn = "arn:aws:iam::aws:policy/ReadOnlyAccess"
+}
+
+data "aws_iam_policy_document" "terraform_plan" {
+  statement {
+    # A plan locks the state while it runs, but never writes the state itself.
+    sid       = "LockState"
+    actions   = ["s3:PutObject", "s3:DeleteObject"]
+    resources = ["arn:aws:s3:::${var.state_bucket}/*.tflock"]
+  }
+
+  statement {
+    # ReadOnlyAccess can read every object. Plans never need these.
+    sid       = "DenyPrivateContent"
+    effect    = "Deny"
+    actions   = ["s3:GetObject", "s3:GetObjectVersion"]
+    resources = var.plan_denied_objects
+  }
+}
+
+resource "aws_iam_role_policy" "terraform_plan" {
+  name   = "terraform-plan"
+  role   = aws_iam_role.terraform_plan.id
+  policy = data.aws_iam_policy_document.terraform_plan.json
 }

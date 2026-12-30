@@ -13,6 +13,11 @@ output "terraform_role_arn" {
   value       = aws_iam_role.terraform.arn
 }
 
+output "terraform_plan_role_arn" {
+  description = "ARN of the read-only plan role. No secret needed: the shared workflow derives it from AWS_TERRAFORM_ROLE_ARN"
+  value       = aws_iam_role.terraform_plan.arn
+}
+
 output "github_secret_instructions" {
   description = "Where to add secrets in each repo"
   value       = <<-EOT
