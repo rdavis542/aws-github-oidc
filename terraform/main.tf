@@ -98,6 +98,13 @@ resource "aws_iam_role_policy_attachment" "packer" {
 
 # Trust policy: any aws-* repo owned by github_org can assume the Terraform role.
 # Scoped by repo name pattern so new projects work automatically without updating this config.
+#
+# Two sub-claim formats are matched because GitHub rolled out immutable subject
+# claims for OIDC tokens on 2026-07-15: repos created (or renamed/transferred)
+# after that date get "repo:owner@ownerId/repo@repoId:ref:..." instead of the
+# classic "repo:owner/repo:ref:...". Existing repos keep the classic format
+# unless they explicitly opt in, so both must stay accepted.
+# https://github.blog/changelog/2026-04-23-immutable-subject-claims-for-github-actions-oidc-tokens/
 data "aws_iam_policy_document" "terraform_trust" {
   statement {
     effect  = "Allow"
@@ -117,7 +124,10 @@ data "aws_iam_policy_document" "terraform_trust" {
     condition {
       test     = "StringLike"
       variable = "token.actions.githubusercontent.com:sub"
-      values   = ["repo:${var.github_org}/aws-*:*"]
+      values = [
+        "repo:${var.github_org}/aws-*:*",     # classic subject claim
+        "repo:${var.github_org}@*/aws-*@*:*", # immutable subject claim
+      ]
     }
   }
 }
